@@ -129,7 +129,8 @@ apt-get install -y curl wget gnupg ca-certificates \
   git git-lfs screen tmux zsh htop btop nvtop fastfetch inxi \
   net-tools iproute2 pciutils usbutils lm-sensors smartmontools \
   bzip2 zip unzip xz-utils zstd rsync \
-  openssh-server openssh-client sshfs
+  openssh-server openssh-client sshfs \
+  cryptsetup systemd-cryptsetup
 
 #
 # System maintenance & security: automatic security updates, /etc history in git,
