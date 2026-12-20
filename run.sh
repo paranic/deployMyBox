@@ -1,61 +1,149 @@
+#!/usr/bin/env bash
 #
 # My box personal setup
-# Do a basic setup of debian 10 and execute this script
+# Do a basic install of Debian 13 "trixie", boot it, and run this script as root:
+#   sudo bash run.sh
+#
+# Third-party repositories get their own keyring in /etc/apt/keyrings and a deb822
+# .sources file (Signed-By), so no vendor key is globally trusted by apt.
 #
 
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+# keep needrestart from interrupting apt runs while this script is running
+export NEEDRESTART_SUSPEND=1
+
+SYSTEM_USER="${SYSTEM_USER:-sysop}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+#
+# Sanity checks
+#
 if [ "$(id -u)" != "0" ]; then
-  echo "You must run this script as root."
-  exit
+  echo "You must run this script as root (sudo bash run.sh)."
+  exit 1
 fi
 
-SYSTEM_USER=sysop
+. /etc/os-release
+VERSION_CODENAME="${VERSION_CODENAME:-}"
+if [ "${ID:-}" != "debian" ] || [ "$VERSION_CODENAME" != "trixie" ]; then
+  echo "WARNING: this script is written for Debian 13 (trixie); this box reports: ${PRETTY_NAME:-unknown}"
+fi
+
+if ! id "$SYSTEM_USER" >/dev/null 2>&1; then
+  echo "User '$SYSTEM_USER' does not exist on this system."
+  exit 1
+fi
+USER_HOME="$(getent passwd "$SYSTEM_USER" | cut -d: -f6)"
+USER_GROUP="$(id -gn "$SYSTEM_USER")"
 
 #
-# Remove deb-src, add contrib non-free and update system
+# Helper: add a third-party apt repository with a scoped key
+#   add_repo <name> <key-url> <uri> <suites> [components]
+# Flat repositories (no components): use an URI ending with "/" and "Suites: ./"
 #
-sed -i "s/^deb-src/#&/g" /etc/apt/sources.list
-sed -i 's/^deb http:\/\/deb.debian.org\/debian\/ bullseye main$/deb http:\/\/deb.debian.org\/debian\/ bullseye main contrib non-free/' /etc/apt/sources.list
+add_repo() {
+  local name=$1 key_url=$2 uri=$3 suites=$4 comps=${5:-}
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL "$key_url" | gpg --dearmor --yes -o "/etc/apt/keyrings/${name}.gpg"
+  chmod 0644 "/etc/apt/keyrings/${name}.gpg"
+  {
+    echo "Types: deb"
+    echo "URIs: ${uri}"
+    echo "Suites: ${suites}"
+    [ -n "$comps" ] && echo "Components: ${comps}"
+    echo "Signed-By: /etc/apt/keyrings/${name}.gpg"
+  } > "/etc/apt/sources.list.d/${name}.sources"
+}
 
 #
-# Upgrade System
+# Enable contrib / non-free / non-free-firmware (needed for NVIDIA driver and firmware)
+# Debian 12+ keeps the archive definition in deb822 format (.sources); .list is the legacy format
 #
-apt-get	update ; apt-get -y dist-upgrade
+echo "==> Configuring Debian repositories"
+shopt -s nullglob
+for f in /etc/apt/sources.list.d/*.sources; do
+  sed -i 's/^Components: main$/Components: main contrib non-free non-free-firmware/' "$f"
+  sed -i 's/^Types: deb deb-src$/Types: deb/' "$f"
+done
+shopt -u nullglob
+if [ -f /etc/apt/sources.list ]; then
+  sed -i -E 's/^(deb (http|https):\/\/[^ ]+ [^ ]+) main$/\1 main contrib non-free non-free-firmware/' /etc/apt/sources.list
+  sed -i 's/^deb-src/#deb-src/' /etc/apt/sources.list
+fi
 
 #
-# Install basic packages
+# Upgrade system
 #
-apt-get install -y apt-transport-https software-properties-common net-tools ssh sshfs git screen bzip2 curl wget rsync zsh htop
+echo "==> Upgrading system"
+apt-get update && apt-get -y dist-upgrade
 
 #
-# Install and confugure sudo
+# Install basic packages (ssh, git, shell, terminals, diagnostics)
 #
+echo "==> Installing basic packages"
+apt-get install -y curl wget gnupg ca-certificates \
+  git git-lfs screen tmux zsh htop btop nvtop fastfetch inxi \
+  net-tools iproute2 pciutils usbutils lm-sensors smartmontools \
+  bzip2 zip unzip xz-utils zstd rsync \
+  openssh-server openssh-client sshfs
+
+#
+# System maintenance & security: automatic security updates, /etc history in git,
+# firmware and CPU microcode, Wi-Fi/network management (the old wireless-tools are deprecated)
+#
+echo "==> Installing maintenance, firmware and networking packages"
+apt-get install -y unattended-upgrades needrestart etckeeper \
+  firmware-linux firmware-linux-nonfree intel-microcode amd64-microcode \
+  network-manager network-manager-gnome iw lxpolkit
+cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+
+#
+# Install and configure sudo (drop-in file instead of editing /etc/sudoers directly)
+#
+echo "==> Configuring sudo"
 apt-get install -y sudo
-echo "$SYSTEM_USER   ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+echo "$SYSTEM_USER ALL=(ALL) NOPASSWD: ALL" > "/etc/sudoers.d/$SYSTEM_USER"
+chmod 0440 "/etc/sudoers.d/$SYSTEM_USER"
+visudo -cf "/etc/sudoers.d/$SYSTEM_USER"
 
 #
-# Install i3wm Window Manager
+# Install Xorg, i3wm and the NVIDIA driver
+# nvidia-driver (Debian non-free) builds its kernel module with DKMS and only becomes
+# active after a reboot. With Secure Boot the module must be signed/enrolled first.
 #
-apt-get install -y i3 xorg xterm nvidia-driver
+echo "==> Installing Xorg, i3 and the NVIDIA driver"
+apt-get install -y xorg xinit i3 xterm feh nvidia-driver
 
 #
-# Install & configure oh-my-zsh (change default shell to zsh, and then exit to continue installation)
+# Install & configure oh-my-zsh + starship prompt
+# starship (from Debian) replaces the theme; powerlevel10k is unmaintained and not packaged.
 #
-apt update ; apt-get -y install zsh
-sudo -u $SYSTEM_USER sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended
-sudo -u $SYSTEM_USER sed -i 's/^ZSH_THEME="robbyrussell"$/ZSH_THEME="amuse"/' /home/$SYSTEM_USER/.zshrc
-apt-get install fonts-powerline
-# TODO: Add a more elegance zsh theme
-# sudo -u $SYSTEM_USER sed -i 's/^ZSH_THEME="robbyrussell"$/ZSH_THEME="powerlevel10k\/powerlevel10k"/' /home/$SYSTEM_USER/.zshrc
-# git clone --depth 1 https://github.com/ryanoasis/nerd-fonts.git /home/$SYSTEM_USER/nerd-fonts
-# ./home/$SYSTEM_USER/nerd-fonts/install.sh
-# git clone --depth=1 https://github.com/romkatv/powerlevel10k.git /home/$SYSTEM_USER/.oh-my-zsh/custom/themes/powerlevel10k
-# chsh -s $(which zsh) $SYSTEM_USER
-# chsh -s $(which zsh)
+echo "==> Installing oh-my-zsh and starship"
+apt-get install -y starship fontconfig
+curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh -o /tmp/ohmyzsh-install.sh
+sudo -u "$SYSTEM_USER" -H sh /tmp/ohmyzsh-install.sh --unattended
+# no oh-my-zsh theme; starship draws the prompt
+sudo -u "$SYSTEM_USER" -H sed -i 's/^ZSH_THEME=.*/ZSH_THEME=""/' "$USER_HOME/.zshrc"
+printf '\neval "$(starship init zsh)"\n' >> "$USER_HOME/.zshrc"
+chown "$SYSTEM_USER:$USER_GROUP" "$USER_HOME/.zshrc"
+chsh -s "$(command -v zsh)" "$SYSTEM_USER"
 
+# Nerd Font with the glyphs starship uses (font files only, no Powerlevel10k theme)
+install -d -m 0755 /usr/local/share/fonts/MesloLGS-NF
+for style in Regular Bold Italic "Bold Italic"; do
+  curl -fsSL "https://github.com/romkatv/powerlevel10k-media/raw/master/MesloLGS%20NF%20${style// /%20}.ttf" \
+    -o "/usr/local/share/fonts/MesloLGS-NF/MesloLGS NF ${style}.ttf"
+done
+fc-cache -f >/dev/null
 
 #
 # Configure keyboard language
 #
+echo "==> Configuring keyboard and X resources"
 printf -- "XKBMODEL=pc105
 XKBLAYOUT=us,gr
 XKBVARIANT=
@@ -64,151 +152,294 @@ XKBOPTIONS=grp:alt_shift_toggle
 BACKSPACE=guess
 " > /etc/default/keyboard
 
-#
-# Configure Xresources
-#
-printf -- "
-XTerm*faceName: DejaVu Sans Mono for Powerline
+printf -- "XTerm*faceName: MesloLGS NF
 #xterm*faceName: Terminus
 xterm*faceSize: 12
 xterm*renderFont: true
-" > /home/$SYSTEM_USER/.Xresources
-chown $SYSTEM_USER.$SYSTEM_USER /home/$SYSTEM_USER/.Xresources
+" > "$USER_HOME/.Xresources"
+chown "$SYSTEM_USER:$USER_GROUP" "$USER_HOME/.Xresources"
 
 #
-# Configure i3wm (has bug, must run under x enviroment)
+# Configure i3wm: write a complete config (i3-config-wizard needs a running X server)
+# An existing config is kept.
 #
-sudo -u sysop i3-config-wizard -m win
-sed -i 's/i3-sensible-terminal/xterm/' /home/$SYSTEM_USER/.config/i3/config
+echo "==> Configuring i3"
+WALLPAPER=""
+if [ -f "$SCRIPT_DIR/bg/KghiCz3.jpg" ]; then
+  WALLPAPER="$USER_HOME/Pictures/wallpaper-debian.jpg"
+  install -D -o "$SYSTEM_USER" -g "$USER_GROUP" -m 0644 "$SCRIPT_DIR/bg/KghiCz3.jpg" "$WALLPAPER"
+fi
+
+if [ ! -f "$USER_HOME/.config/i3/config" ]; then
+  cat > /tmp/i3-config <<'EOF'
+# i3 config file (v4) - generated by deployMyBox
+# Full reference: https://i3wm.org/docs/userguide.html
+
+set $mod Mod4
+
+# Font for window titles. Will also be used by the bar unless a different font
+# is used in the bar {} block below.
+font pango:monospace 8
+
+# This config is being used for the configurator
+# Use Mouse+$mod to drag floating windows to their wanted position
+floating_modifier $mod
+
+# start a terminal
+bindsym $mod+Return exec xterm
+
+# kill focused window
+bindsym $mod+Shift+q kill
+
+# start dmenu (a program launcher)
+bindsym $mod+d exec --no-startup-id dmenu_run
+# There also is i3-dmenu-desktop which only displays applications shipping a
+# .desktop file. It is a wrapper around dmenu, so you need dmenu installed:
+# bindsym $mod+d exec --no-startup-id i3-dmenu-desktop
+
+# change focus
+bindsym $mod+j focus left
+bindsym $mod+k focus down
+bindsym $mod+l focus up
+bindsym $mod+semicolon focus right
+
+# alternatively, you can use the cursor keys:
+bindsym $mod+Left focus left
+bindsym $mod+Down focus down
+bindsym $mod+Up focus up
+bindsym $mod+Right focus right
+
+# move a focused window
+bindsym $mod+Shift+j move left
+bindsym $mod+Shift+k move down
+bindsym $mod+Shift+l move up
+bindsym $mod+Shift+semicolon move right
+
+# alternatively, you can use the cursor keys:
+bindsym $mod+Shift+Left move left
+bindsym $mod+Shift+Down move down
+bindsym $mod+Shift+Up move up
+bindsym $mod+Shift+Right move right
+
+# split in horizontal orientation
+bindsym $mod+h split h
+
+# split in vertical orientation
+bindsym $mod+v split v
+
+# enter fullscreen mode for the focused container
+bindsym $mod+f fullscreen toggle
+
+# change container layout (stacked, tabbed, toggle split)
+bindsym $mod+s layout stacking
+bindsym $mod+w layout tabbed
+bindsym $mod+e layout toggle split
+
+# toggle tiling / floating
+bindsym $mod+Shift+space floating toggle
+
+# change focus between tiling / floating windows
+bindsym $mod+space focus mode_toggle
+
+# focus the parent container
+bindsym $mod+a focus parent
+
+# define names for default workspaces for which we configure key bindings later on.
+# We use variables to avoid repeating the same names in multiple places.
+set $ws1 "1"
+set $ws2 "2"
+set $ws3 "3"
+set $ws4 "4"
+set $ws5 "5"
+set $ws6 "6"
+set $ws7 "7"
+set $ws8 "8"
+set $ws9 "9"
+set $ws10 "10"
+
+# switch to workspace
+bindsym $mod+1 workspace $ws1
+bindsym $mod+2 workspace $ws2
+bindsym $mod+3 workspace $ws3
+bindsym $mod+4 workspace $ws4
+bindsym $mod+5 workspace $ws5
+bindsym $mod+6 workspace $ws6
+bindsym $mod+7 workspace $ws7
+bindsym $mod+8 workspace $ws8
+bindsym $mod+9 workspace $ws9
+bindsym $mod+0 workspace $ws10
+
+# move focused container to workspace
+bindsym $mod+Shift+1 move container to workspace $ws1
+bindsym $mod+Shift+2 move container to workspace $ws2
+bindsym $mod+Shift+3 move container to workspace $ws3
+bindsym $mod+Shift+4 move container to workspace $ws4
+bindsym $mod+Shift+5 move container to workspace $ws5
+bindsym $mod+Shift+6 move container to workspace $ws6
+bindsym $mod+Shift+7 move container to workspace $ws7
+bindsym $mod+Shift+8 move container to workspace $ws8
+bindsym $mod+Shift+9 move container to workspace $ws9
+bindsym $mod+Shift+0 move container to workspace $ws10
+
+# reload the configuration file
+bindsym $mod+Shift+c reload
+# restart i3 inplace (preserves your layout/session, can be used to upgrade i3)
+bindsym $mod+Shift+r restart
+# exit i3 (logs you out of your X session)
+bindsym $mod+Shift+e exec "i3-nagbar -t warning -m 'You pressed the exit shortcut. Do you really want to exit i3? This will end your X session.' -B 'Yes, exit i3' 'i3-msg exit'"
+
+# resize window (you can also use the mouse for that)
+mode "resize" {
+        # These bindings trigger as soon as you enter the resize mode
+
+        # Pressing left will shrink the window's width.
+        # Pressing right will grow the window's width.
+        # Pressing up will shrink the window's height.
+        # Pressing down will grow the window's height.
+        bindsym j resize shrink width 10 px or 10 ppt
+        bindsym k resize grow height 10 px or 10 ppt
+        bindsym l resize shrink height 10 px or 10 ppt
+        bindsym semicolon resize grow width 10 px or 10 ppt
+
+        # same bindings, but for the arrow keys
+        bindsym Left resize shrink width 10 px or 10 ppt
+        bindsym Down resize grow height 10 px or 10 ppt
+        bindsym Up resize shrink height 10 px or 10 ppt
+        bindsym Right resize grow width 10 px or 10 ppt
+
+        # back to normal: Enter or Escape or $mod+r
+        bindsym Return mode "default"
+        bindsym Escape mode "default"
+        bindsym $mod+r mode "default"
+}
+
+bindsym $mod+r mode "resize"
+
+# Start i3bar to display a workspace bar (plus the additional information we find
+# useful, not included in the default bar configuration)
+bar {
+        status_command i3status
+}
+
+# Autostart
+__WALLPAPER_LINE__exec --no-startup-id nm-applet
+exec --no-startup-id lxpolkit
+EOF
+  if [ -n "$WALLPAPER" ]; then
+    sed -i "s#__WALLPAPER_LINE__#exec --no-startup-id feh --bg-scale $WALLPAPER\n#" /tmp/i3-config
+  else
+    sed -i 's#__WALLPAPER_LINE__##' /tmp/i3-config
+  fi
+  install -d -o "$SYSTEM_USER" -g "$USER_GROUP" -m 0755 "$USER_HOME/.config/i3"
+  install -o "$SYSTEM_USER" -g "$USER_GROUP" -m 0644 /tmp/i3-config "$USER_HOME/.config/i3/config"
+  rm -f /tmp/i3-config
+else
+  echo "    $USER_HOME/.config/i3/config already exists, keeping it."
+fi
 
 #
-# Install various tools
+# Third-party repositories (all keys are scoped to their own repository)
 #
-apt-get install -y pulseaudio pavucontrol wireless-tools feh
-
-#
-# Install Chromium browser
-#
-apt-get install -y chromium
-
-#
-# Install Brave browser
-#
-apt install -y gnupg2
-wget -qO- https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg | gpg --dearmor | tee /etc/apt/trusted.gpg.d/brave-browser-archive-keyring.gpg >/dev/null
-echo "deb [arch=amd64] https://brave-browser-apt-release.s3.brave.com/ stable main" | tee /etc/apt/sources.list.d/brave-browser-release.list >/dev/null
-apt update ; apt install -y brave-browser
-
-#
-# Install Opera browser
-#
-apt-get install -y gnupg2
-wget -qO- https://deb.opera.com/archive.key | gpg --dearmor | tee /etc/apt/trusted.gpg.d/opera-archive-keyring.gpg >/dev/null
-echo "deb [arch=i386,amd64] https://deb.opera.com/opera-stable/ stable non-free" | tee /etc/apt/sources.list.d/opera.list >/dev/null
-apt-get update ; apt-get install -y opera-stable
-rm -rf /etc/apt/sources.list.d/opera.list # sorry bro
-
-#
-# Install Visual Studio Code
-#
-apt-get install -y gnupg2
-wget -qO- https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor | tee /etc/apt/trusted.gpg.d/vscode-archive-keyring.gpg >/dev/null
-echo "deb [arch=amd64] https://packages.microsoft.com/repos/vscode stable main" | tee /etc/apt/sources.list.d/vscode.list >/dev/null
-apt-get update ; apt-get install -y code
-
-#
-# Install Sublime Text Editor
-#
-apt-get install -y gnupg2
-wget -qO - https://download.sublimetext.com/sublimehq-pub.gpg | gpg --dearmor | tee /etc/apt/trusted.gpg.d/sublime-archive-keyring.gpg >/dev/null
-echo "deb https://download.sublimetext.com/ apt/stable/" | tee /etc/apt/sources.list.d/sublime-text.list >/dev/null
-apt-get update ; apt-get install -y sublime-text
-
-#
-# Install Skype
-#
-apt-get install -y gnupg2
-wget https://repo.skype.com/latest/skypeforlinux-64.deb -P /tmp
-dpkg -i /tmp/skypeforlinux-64.deb
-apt-get install -f -y
-
-#
-# Install Discord (TMPFIX: for debian 11)
-#
-wget "https://discordapp.com/api/download?platform=linux&format=deb" -O /tmp/discord.deb
-dpkg -i /tmp/discord.deb
-apt-get install -f -y
-
-#
-# Install current LTS nodejs
-#
-curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash -
+echo "==> Adding third-party repositories"
+add_repo docker    https://download.docker.com/linux/debian/gpg \
+                  https://download.docker.com/linux/debian "$VERSION_CODENAME" stable
+add_repo brave     https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg \
+                  https://brave-browser-apt-release.s3.brave.com stable main
+add_repo opera     https://deb.opera.com/archive.key \
+                  https://deb.opera.com/opera-stable stable non-free
+add_repo microsoft https://packages.microsoft.com/keys/microsoft.asc \
+                  https://packages.microsoft.com/repos/code stable main
+add_repo sublime   https://download.sublimetext.com/sublimehq-pub.gpg \
+                  https://download.sublimetext.com/apt/stable/ ./          # flat repository
+add_repo dbeaver   https://dbeaver.io/debs/dbeaver.gpg.key \
+                  https://dbeaver.io/debs/dbeaver-ce/ ./                    # flat repository
 apt-get update
-apt-get -y install nodejs
 
 #
-# Install composer.phar
+# Browsers: Chromium (Debian), Brave and Opera (own repositories)
+# Opera's package wants to add its own apt source on install; the repository is already
+# configured above, so answer "no" in advance.
 #
-apt-get install -y php-cli php-curl php-zip
-wget "https://getcomposer.org/installer" -O /tmp/composer-setup.php
-php /tmp/composer-setup.php --install-dir=/bin --filename=composer --quiet
+echo "==> Installing browsers"
+apt-get install -y chromium brave-browser
+echo "opera-stable opera-stable/add-deb-source boolean false" | debconf-set-selections
+apt-get install -y opera-stable
 
 #
-# Install Docker CE
+# Visual Studio Code, Sublime Text, DBeaver
 #
-apt-get install -y gnupg2
-wget -qO- https://download.docker.com/linux/debian/gpg | gpg --dearmor | tee /etc/apt/trusted.gpg.d/docker-archive-keyring.gpg >/dev/null
-add-apt-repository "deb [arch=amd64] https://download.docker.com/linux/debian $(lsb_release -cs) stable"
-apt-get update ; apt-get install -y docker-ce
-usermod -aG docker $SYSTEM_USER
+echo "==> Installing editors and database tools"
+apt-get install -y code sublime-text dbeaver-ce
 
 #
-# Install docker-composer
+# Discord (no apt repository exists; the client updates itself)
 #
-wget "https://github.com/docker/compose/releases/download/1.29.2/docker-compose-$(uname -s)-$(uname -m)" -O /usr/local/bin/docker-compose
-chmod +x /usr/local/bin/docker-compose
+echo "==> Installing Discord"
+curl -fL 'https://discord.com/api/download?platform=linux&format=deb' -o /tmp/discord.deb
+apt-get install -y /tmp/discord.deb
 
 #
-# Install MongoDB Compass Community Edition
+# Install nvm (Node Version Manager) for the user and make the latest LTS the default
+# nvm lives in ~$SYSTEM_USER/.nvm, so every project can use its own Node version via a
+# .nvmrc file ("nvm use"); shells without a .nvmrc use the default LTS.
 #
-wget "https://downloads.mongodb.com/compass/mongodb-compass_1.30.1_amd64.deb" -P /tmp
-dpkg -i /tmp/mongodb-compass_1.30.1_amd64.deb
+echo "==> Installing nvm and the default Node.js LTS"
+NVM_VERSION="v0.42.0"
+curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_VERSION}/install.sh" -o /tmp/nvm-install.sh
+sudo -u "$SYSTEM_USER" -H env \
+  NVM_DIR="$USER_HOME/.nvm" NVM_INSTALL_VERSION="$NVM_VERSION" PROFILE="$USER_HOME/.zshrc" \
+  bash /tmp/nvm-install.sh
+sudo -u "$SYSTEM_USER" -H bash -c '
+  export NVM_DIR="$HOME/.nvm"
+  . "$NVM_DIR/nvm.sh"
+  nvm install --lts
+  nvm alias default "lts/*"
+'
 
 #
-# Install php-cli & composer.phar
+# Install PHP CLI & composer (both from Debian)
 #
-apt-get install -y php-cli
-wget "https://getcomposer.org/installer" -O /tmp/composer-setup.php
-php /tmp/composer-setup.php --install-dir=/bin --filename=composer --quiet
+echo "==> Installing PHP and composer"
+apt-get install -y php-cli php-curl php-zip composer
 
 #
-# Install DBeaver
+# Install Docker CE (Compose is the docker-compose-plugin, not the standalone binary)
 #
-wget -qO- https://dbeaver.io/debs/dbeaver.gpg.key | gpg --dearmor | tee /etc/apt/trusted.gpg.d/dbeaver-archive-keyring.gpg >/dev/null
-echo "deb https://dbeaver.io/debs/dbeaver-ce /" | tee /etc/apt/sources.list.d/dbeaver.list >/dev/null
-apt-get update ; apt-get install -y dbeaver-ce
+echo "==> Installing Docker CE"
+apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+usermod -aG docker "$SYSTEM_USER"
 
 #
-# Install Real VNC Viewer
+# Install Postman (no apt repository; tarball release)
 #
-wget "https://www.realvnc.com/download/file/viewer.files/VNC-Viewer-6.21.1109-Linux-x64.deb" -P /tmp
-dpkg -i /tmp/VNC-Viewer-6.21.1109-Linux-x64.deb
-
-#
-# Install Oracle VirtualBox
-#
-wget -q https://www.virtualbox.org/download/oracle_vbox_2016.asc -O- | gpg --dearmor | tee /etc/apt/trusted.gpg.d/oracle_vbox_2016-archive-keyring.gpg >/dev/null
-wget -q https://www.virtualbox.org/download/oracle_vbox.asc -O- | gpg --dearmor | tee /etc/apt/trusted.gpg.d/oracle_vbox-archive-keyring.gpg >/dev/null
-echo "deb [arch=amd64] http://download.virtualbox.org/virtualbox/debian bullseye contrib" | tee /etc/apt/sources.list.d/virtualbox.list >/dev/null
-apt-get update ; apt-get install -y virtualbox-6.1
-
-#
-# Install Postman
-#
-wget "https://dl.pstmn.io/download/latest/linux64" -O /tmp/postman.tar.gz
+echo "==> Installing Postman"
+curl -fsSL https://dl.pstmn.io/download/latest/linux64 -o /tmp/postman.tar.gz
 tar -xzf /tmp/postman.tar.gz -C /opt/
-sudo ln -s /opt/Postman/Postman /usr/local/bin/postman
+ln -sf /opt/Postman/Postman /usr/local/bin/postman
 
 #
-# Work In Progress...
+# Install Ollama (https://ollama.com/download/linux)
+# The NVIDIA driver from Debian is only active after a reboot. Ollama's installer would
+# otherwise try to install NVIDIA's own CUDA driver packages, so only run it when
+# nvidia-smi works and shows the GPU (RTX 3060 Ti is supported by Debian's driver).
 #
+echo "==> Installing Ollama"
+if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
+  curl -fsSL https://ollama.com/install.sh -o /tmp/ollama_install.sh
+  sh /tmp/ollama_install.sh
+else
+  echo "    NVIDIA driver is not active yet. Reboot and run:"
+  echo "      curl -fsSL https://ollama.com/install.sh | sh"
+fi
+
+#
+# Cleanup
+#
+rm -f /tmp/ohmyzsh-install.sh /tmp/discord.deb /tmp/nvm-install.sh /tmp/postman.tar.gz /tmp/ollama_install.sh
+apt-get -y autoremove
+apt-get clean
+
+echo
+echo "==> Done. Reboot now (NVIDIA driver, docker group membership)."
+[ -f "$USER_HOME/.config/i3/config" ] && echo "    i3: $mod+Enter opens xterm, $mod+d opens dmenu."
+echo "    Log in as $SYSTEM_USER and start the desktop with: startx"
