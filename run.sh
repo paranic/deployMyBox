@@ -57,18 +57,61 @@ add_repo() {
 }
 
 #
-# Enable contrib / non-free / non-free-firmware (needed for NVIDIA driver and firmware)
-# Debian 12+ keeps the archive definition in deb822 format (.sources); .list is the legacy format
+# Enable contrib / non-free / non-free-firmware (needed for NVIDIA driver and firmware).
+# Debian 12+ keeps the archive definition in deb822 format (.sources); .list is the legacy format.
 #
 echo "==> Configuring Debian repositories"
 shopt -s nullglob
 for f in /etc/apt/sources.list.d/*.sources; do
-  sed -i 's/^Components: main$/Components: main contrib non-free non-free-firmware/' "$f"
+  if grep -Eq '^URIs:.*debian\.org' "$f"; then
+    tmp="$(mktemp "${f}.XXXXXX")"
+    awk '
+      BEGIN { RS = ""; ORS = "\n\n" }
+      {
+        count = split($0, lines, "\n")
+        is_debian = 0
+        for (i = 1; i <= count; i++) {
+          if (lines[i] ~ /^URIs:/ && lines[i] ~ /debian\.org/) is_debian = 1
+        }
+        for (i = 1; i <= count; i++) {
+          if (is_debian && lines[i] ~ /^Components:/) {
+            if (lines[i] !~ /(^|[[:space:]])contrib([[:space:]]|$)/) lines[i] = lines[i] " contrib"
+            if (lines[i] !~ /(^|[[:space:]])non-free([[:space:]]|$)/) lines[i] = lines[i] " non-free"
+            if (lines[i] !~ /(^|[[:space:]])non-free-firmware([[:space:]]|$)/) lines[i] = lines[i] " non-free-firmware"
+          }
+        }
+        for (i = 1; i <= count; i++) {
+          printf "%s%s", lines[i], (i < count ? "\n" : "\n\n")
+        }
+      }
+    ' "$f" > "$tmp"
+    chmod --reference="$f" "$tmp"
+    mv "$tmp" "$f"
+  fi
   sed -i 's/^Types: deb deb-src$/Types: deb/' "$f"
 done
 shopt -u nullglob
 if [ -f /etc/apt/sources.list ]; then
-  sed -i -E 's/^(deb (http|https):\/\/[^ ]+ [^ ]+) main$/\1 main contrib non-free non-free-firmware/' /etc/apt/sources.list
+  tmp="$(mktemp /etc/apt/sources.list.XXXXXX)"
+  awk '
+    $1 == "deb" && $0 ~ /debian\.org/ {
+      uri = 0
+      for (i = 2; i <= NF; i++) {
+        if ($i ~ /^https?:\/\//) {
+          uri = i
+          break
+        }
+      }
+      if (uri > 0) {
+        if ($0 !~ /(^|[[:space:]])contrib([[:space:]]|$)/) $0 = $0 " contrib"
+        if ($0 !~ /(^|[[:space:]])non-free([[:space:]]|$)/) $0 = $0 " non-free"
+        if ($0 !~ /(^|[[:space:]])non-free-firmware([[:space:]]|$)/) $0 = $0 " non-free-firmware"
+      }
+    }
+    { print }
+  ' /etc/apt/sources.list > "$tmp"
+  chmod --reference=/etc/apt/sources.list "$tmp"
+  mv "$tmp" /etc/apt/sources.list
   sed -i 's/^deb-src/#deb-src/' /etc/apt/sources.list
 fi
 
@@ -90,12 +133,12 @@ apt-get install -y curl wget gnupg ca-certificates \
 
 #
 # System maintenance & security: automatic security updates, /etc history in git,
-# firmware and CPU microcode, Wi-Fi/network management (the old wireless-tools are deprecated)
+# firmware and CPU microcode, and wireless tools (the old wireless-tools are deprecated)
 #
 echo "==> Installing maintenance, firmware and networking packages"
 apt-get install -y unattended-upgrades needrestart etckeeper \
   firmware-linux firmware-linux-nonfree intel-microcode amd64-microcode \
-  network-manager network-manager-gnome iw lxpolkit
+  iw lxpolkit
 cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
@@ -111,12 +154,12 @@ chmod 0440 "/etc/sudoers.d/$SYSTEM_USER"
 visudo -cf "/etc/sudoers.d/$SYSTEM_USER"
 
 #
-# Install Xorg, i3wm and the NVIDIA driver
-# nvidia-driver (Debian non-free) builds its kernel module with DKMS and only becomes
-# active after a reboot. With Secure Boot the module must be signed/enrolled first.
+# Install Xorg, i3wm, kernel headers and the NVIDIA driver
+# nvidia-driver (Debian non-free) builds its kernel module with DKMS, which requires
+# matching kernel headers. With Secure Boot the module must be signed/enrolled first.
 #
 echo "==> Installing Xorg, i3 and the NVIDIA driver"
-apt-get install -y xorg xinit i3 xterm feh nvidia-driver
+apt-get install -y linux-headers-amd64 xorg xinit i3 xterm feh nvidia-driver
 
 #
 # Install & configure oh-my-zsh + starship prompt
@@ -124,11 +167,20 @@ apt-get install -y xorg xinit i3 xterm feh nvidia-driver
 #
 echo "==> Installing oh-my-zsh and starship"
 apt-get install -y starship fontconfig
-curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh -o /tmp/ohmyzsh-install.sh
-sudo -u "$SYSTEM_USER" -H sh /tmp/ohmyzsh-install.sh --unattended
+if [ -f "$USER_HOME/.oh-my-zsh/oh-my-zsh.sh" ]; then
+  echo "    oh-my-zsh already exists, keeping it."
+elif [ -e "$USER_HOME/.oh-my-zsh" ]; then
+  echo "oh-my-zsh exists at $USER_HOME/.oh-my-zsh but is incomplete; repair or remove it before rerunning." >&2
+  exit 1
+else
+  curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh -o /tmp/ohmyzsh-install.sh
+  sudo -u "$SYSTEM_USER" -H sh /tmp/ohmyzsh-install.sh --unattended
+fi
 # no oh-my-zsh theme; starship draws the prompt
 sudo -u "$SYSTEM_USER" -H sed -i 's/^ZSH_THEME=.*/ZSH_THEME=""/' "$USER_HOME/.zshrc"
-printf '\neval "$(starship init zsh)"\n' >> "$USER_HOME/.zshrc"
+if ! grep -Fqx 'eval "$(starship init zsh)"' "$USER_HOME/.zshrc"; then
+  printf '\neval "$(starship init zsh)"\n' >> "$USER_HOME/.zshrc"
+fi
 chown "$SYSTEM_USER:$USER_GROUP" "$USER_HOME/.zshrc"
 chsh -s "$(command -v zsh)" "$SYSTEM_USER"
 
@@ -322,7 +374,7 @@ bar {
 }
 
 # Autostart
-__WALLPAPER_LINE__exec --no-startup-id nm-applet
+__WALLPAPER_LINE__
 exec --no-startup-id lxpolkit
 EOF
   if [ -n "$WALLPAPER" ]; then
@@ -350,10 +402,18 @@ add_repo opera     https://deb.opera.com/archive.key \
 add_repo microsoft https://packages.microsoft.com/keys/microsoft.asc \
                   https://packages.microsoft.com/repos/code stable main
 add_repo sublime   https://download.sublimetext.com/sublimehq-pub.gpg \
-                  https://download.sublimetext.com/apt/stable/ ./          # flat repository
+                  https://download.sublimetext.com/ apt/stable/
 add_repo dbeaver   https://dbeaver.io/debs/dbeaver.gpg.key \
                   https://dbeaver.io/debs/dbeaver-ce/ ./                    # flat repository
+add_repo github-cli https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+                   https://cli.github.com/packages stable main
 apt-get update
+
+#
+# GitHub CLI
+#
+echo "==> Installing GitHub CLI"
+apt-get install -y gh
 
 #
 # Browsers: Chromium (Debian), Brave and Opera (own repositories)
@@ -379,12 +439,48 @@ curl -fL 'https://discord.com/api/download?platform=linux&format=deb' -o /tmp/di
 apt-get install -y /tmp/discord.deb
 
 #
+# RustDesk remote desktop client (download the Debian package for this machine
+# architecture from the latest GitHub release).
+#
+echo "==> Installing RustDesk"
+case "$(dpkg --print-architecture)" in
+  amd64) rustdesk_asset_pattern='/rustdesk-[^/]*-x86_64\.deb$' ;;
+  arm64) rustdesk_asset_pattern='/rustdesk-[^/]*-aarch64\.deb$' ;;
+  *)
+    echo "    RustDesk automatic installation is unsupported for architecture $(dpkg --print-architecture)." >&2
+    exit 1
+    ;;
+esac
+curl -fsSL https://api.github.com/repos/rustdesk/rustdesk/releases/latest \
+  -o /tmp/rustdesk-release.json
+rustdesk_url="$(
+  grep -oE '"browser_download_url":[[:space:]]*"[^"]+' /tmp/rustdesk-release.json |
+    sed 's/^"browser_download_url":[[:space:]]*"//' |
+    grep -E "${rustdesk_asset_pattern}" |
+    head -n 1
+)"
+if [ -z "$rustdesk_url" ]; then
+  echo "    Could not find a RustDesk package for $(dpkg --print-architecture)." >&2
+  exit 1
+fi
+curl -fL "$rustdesk_url" -o /tmp/rustdesk.deb
+apt-get install -y /tmp/rustdesk.deb
+
+#
 # Install nvm (Node Version Manager) for the user and make the latest LTS the default
 # nvm lives in ~$SYSTEM_USER/.nvm, so every project can use its own Node version via a
 # .nvmrc file ("nvm use"); shells without a .nvmrc use the default LTS.
 #
 echo "==> Installing nvm and the default Node.js LTS"
-NVM_VERSION="v0.42.0"
+NVM_VERSION="$(
+  curl -fsSL https://api.github.com/repos/nvm-sh/nvm/releases/latest |
+    sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\\([^"]*\\)".*/\\1/p' |
+    head -n 1
+)"
+if [ -z "$NVM_VERSION" ]; then
+  echo "Could not determine the latest nvm release." >&2
+  exit 1
+fi
 curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_VERSION}/install.sh" -o /tmp/nvm-install.sh
 sudo -u "$SYSTEM_USER" -H env \
   NVM_DIR="$USER_HOME/.nvm" NVM_INSTALL_VERSION="$NVM_VERSION" PROFILE="$USER_HOME/.zshrc" \
@@ -435,7 +531,8 @@ fi
 #
 # Cleanup
 #
-rm -f /tmp/ohmyzsh-install.sh /tmp/discord.deb /tmp/nvm-install.sh /tmp/postman.tar.gz /tmp/ollama_install.sh
+rm -f /tmp/ohmyzsh-install.sh /tmp/discord.deb /tmp/rustdesk-release.json /tmp/rustdesk.deb \
+  /tmp/nvm-install.sh /tmp/postman.tar.gz /tmp/ollama_install.sh
 apt-get -y autoremove
 apt-get clean
 
